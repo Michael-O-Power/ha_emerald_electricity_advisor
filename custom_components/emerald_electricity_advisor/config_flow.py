@@ -22,7 +22,6 @@ class EmeraldConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     """Handle a config flow for Emerald Electricity Advisor."""
 
     VERSION = 1
-    CONNECTION_CLASS = config_entries.CONN_CLASS_LOCAL_PUSH
 
     async def async_step_user(
         self, user_input: Optional[Dict[str, Any]] = None
