@@ -43,10 +43,13 @@ class EmeraldBLEClient:
         self.client: Optional[BleakClient] = None
         self.is_connected = False
         self.probe_logging = False
+        self._expected_disconnect = False
 
     def _handle_client_disconnect(self, client: BleakClient) -> None:
         """Handle physical disconnections from the Bleak client."""
-        _LOGGER.warning(f"Physical BLE connection lost for {self.ble_address}.")
+        if not self._expected_disconnect:
+            _LOGGER.warning(f"Physical BLE connection lost for {self.ble_address}.")
+        # else: intentional end-of-poll disconnect (warning suppressed)
         self.is_connected = False
         
         # Fire the callback to flag the coordinator
@@ -119,6 +122,7 @@ class EmeraldBLEClient:
         """Disconnect from the Emerald device and explicitly clear the backend instances."""
         if self.client:
             try:
+                self._expected_disconnect = True
                 if self.is_connected:
                     try:
                         await self.client.stop_notify(READ_CHAR_UUID)
@@ -130,6 +134,7 @@ class EmeraldBLEClient:
                 _LOGGER.error(f"Error while executing Bleak disconnect: {err}")
             finally:
                 self.is_connected = False
+                self._expected_disconnect = False
                 self.client = None
 
     async def send_heartbeat(self) -> bool:
