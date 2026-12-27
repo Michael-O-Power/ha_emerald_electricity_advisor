@@ -119,41 +119,22 @@ class EmeraldDataUpdateCoordinator(DataUpdateCoordinator):
                         return
 
                 now_local = dt_util.now()
-                start_local = now_local - timedelta(hours=1)
-                ts_start = _encode_ts(start_local)
-                ts_end = _encode_ts(now_local)
+                midnight_local = now_local.replace(hour=0, minute=0, second=0, microsecond=0)
+                end_local = now_local + timedelta(hours=1)
+                ts_midnight = _encode_ts(midnight_local)
+                ts_end = _encode_ts(end_local)
 
                 await self.ble_client.write_raw_command(
-                    bytes.fromhex("0001010200"), "getDeviceTime"
+                    bytes.fromhex("0001021308") + ts_midnight + ts_end,
+                    "getEvery30sWithinHours(midnight..now+1h)",
                 )
-                await asyncio.sleep(2.0)
+                await asyncio.sleep(8.0)
 
                 await self.ble_client.write_raw_command(
-                    bytes.fromhex("0001020100"), "getUpdatedPower"
+                    bytes.fromhex("0001020306") + ts_midnight + bytes.fromhex("0064"),
+                    "getEvery30sPowerConsumption(midnight+0064)",
                 )
-                await asyncio.sleep(2.0)
-
-                await self.ble_client.write_raw_command(
-                    bytes.fromhex("0001020400"), "startGettingHistory"
-                )
-                await asyncio.sleep(1.5)
-
-                await self.ble_client.write_raw_command(
-                    bytes.fromhex("0001020306") + ts_start + b"\x00\x00",
-                    "getEvery30sPowerConsumption(start+0000)",
-                )
-                await asyncio.sleep(4.0)
-
-                await self.ble_client.write_raw_command(
-                    bytes.fromhex("0001021308") + ts_start + ts_end,
-                    "getEvery30sWithinHours(start+end)",
-                )
-                await asyncio.sleep(4.0)
-
-                await self.ble_client.write_raw_command(
-                    bytes.fromhex("0001020600"), "endGettingHistory"
-                )
-                await asyncio.sleep(1.5)
+                await asyncio.sleep(8.0)
             finally:
                 self.ble_client.probe_logging = False
                 if not self.continuous_mode and self.ble_client.is_connected:
@@ -187,41 +168,22 @@ class EmeraldDataUpdateCoordinator(DataUpdateCoordinator):
                         return
 
                 now_local = dt_util.now()
-                start_local = now_local - timedelta(hours=1)
-                ts_start = _encode_ts(start_local)
-                ts_end = _encode_ts(now_local)
+                midnight_local = now_local.replace(hour=0, minute=0, second=0, microsecond=0)
+                end_local = now_local + timedelta(hours=1)
+                ts_midnight = _encode_ts(midnight_local)
+                ts_end = _encode_ts(end_local)
 
                 await self.ble_client.write_raw_command(
-                    bytes.fromhex("0001010200"), "getDeviceTime"
+                    bytes.fromhex("0001021308") + ts_midnight + ts_end,
+                    "getEvery30sWithinHours(midnight..now+1h)",
                 )
-                await asyncio.sleep(2.0)
+                await asyncio.sleep(8.0)
 
                 await self.ble_client.write_raw_command(
-                    bytes.fromhex("0001020100"), "getUpdatedPower"
+                    bytes.fromhex("0001020306") + ts_midnight + bytes.fromhex("0064"),
+                    "getEvery30sPowerConsumption(midnight+0064)",
                 )
-                await asyncio.sleep(2.0)
-
-                await self.ble_client.write_raw_command(
-                    bytes.fromhex("0001020400"), "startGettingHistory"
-                )
-                await asyncio.sleep(1.5)
-
-                await self.ble_client.write_raw_command(
-                    bytes.fromhex("0001020306") + ts_start + b"\x00\x00",
-                    "getEvery30sPowerConsumption(start+0000)",
-                )
-                await asyncio.sleep(4.0)
-
-                await self.ble_client.write_raw_command(
-                    bytes.fromhex("0001021308") + ts_start + ts_end,
-                    "getEvery30sWithinHours(start+end)",
-                )
-                await asyncio.sleep(4.0)
-
-                await self.ble_client.write_raw_command(
-                    bytes.fromhex("0001020600"), "endGettingHistory"
-                )
-                await asyncio.sleep(1.5)
+                await asyncio.sleep(8.0)
             finally:
                 self.ble_client.probe_logging = False
                 if not self.continuous_mode and self.ble_client.is_connected:
