@@ -97,11 +97,135 @@ class EmeraldDataUpdateCoordinator(DataUpdateCoordinator):
 
         await self._async_poll_once(raise_on_fail=False)
 
+    async def async_probe_history(self) -> None:
+        """Probe Emerald history BLE commands and log raw responses."""
+        def _encode_ts(dt: datetime) -> bytes:
+            val = (
+                ((dt.year - 2000) << 26)
+                | (dt.month << 22)
+                | (dt.day << 17)
+                | (dt.hour << 12)
+                | (dt.minute << 6)
+                | dt.second
+            )
+            return val.to_bytes(4, "big")
+
+        async with self._ble_lock:
+            self.ble_client.probe_logging = True
+            try:
+                if not self.ble_client.is_connected:
+                    if not await self.ble_client.connect(self.hass):
+                        _LOGGER.error("EMERALD_PROBE failed to connect")
+                        return
+
+                now_local = dt_util.now()
+                start_local = now_local - timedelta(hours=1)
+                ts_start = _encode_ts(start_local)
+                ts_end = _encode_ts(now_local)
+
+                await self.ble_client.write_raw_command(
+                    bytes.fromhex("0001010200"), "getDeviceTime"
+                )
+                await asyncio.sleep(2.0)
+
+                await self.ble_client.write_raw_command(
+                    bytes.fromhex("0001020100"), "getUpdatedPower"
+                )
+                await asyncio.sleep(2.0)
+
+                await self.ble_client.write_raw_command(
+                    bytes.fromhex("0001020400"), "startGettingHistory"
+                )
+                await asyncio.sleep(1.5)
+
+                await self.ble_client.write_raw_command(
+                    bytes.fromhex("0001020306") + ts_start + b"\x00\x00",
+                    "getEvery30sPowerConsumption(start+0000)",
+                )
+                await asyncio.sleep(4.0)
+
+                await self.ble_client.write_raw_command(
+                    bytes.fromhex("0001021308") + ts_start + ts_end,
+                    "getEvery30sWithinHours(start+end)",
+                )
+                await asyncio.sleep(4.0)
+
+                await self.ble_client.write_raw_command(
+                    bytes.fromhex("0001020600"), "endGettingHistory"
+                )
+                await asyncio.sleep(1.5)
+            finally:
+                self.ble_client.probe_logging = False
+                if not self.continuous_mode and self.ble_client.is_connected:
+                    await self._async_safe_disconnect()
+
     async def _async_scheduled_poll(self, now: Any) -> None:
         """Run a scheduled poll-and-disconnect cycle."""
         if self.continuous_mode:
             return
         await self._async_poll_once(raise_on_fail=False)
+
+    async def async_probe_history(self) -> None:
+        """Probe Emerald history BLE commands and log raw responses."""
+        def _encode_ts(dt: datetime) -> bytes:
+            val = (
+                ((dt.year - 2000) << 26)
+                | (dt.month << 22)
+                | (dt.day << 17)
+                | (dt.hour << 12)
+                | (dt.minute << 6)
+                | dt.second
+            )
+            return val.to_bytes(4, "big")
+
+        async with self._ble_lock:
+            self.ble_client.probe_logging = True
+            try:
+                if not self.ble_client.is_connected:
+                    if not await self.ble_client.connect(self.hass):
+                        _LOGGER.error("EMERALD_PROBE failed to connect")
+                        return
+
+                now_local = dt_util.now()
+                start_local = now_local - timedelta(hours=1)
+                ts_start = _encode_ts(start_local)
+                ts_end = _encode_ts(now_local)
+
+                await self.ble_client.write_raw_command(
+                    bytes.fromhex("0001010200"), "getDeviceTime"
+                )
+                await asyncio.sleep(2.0)
+
+                await self.ble_client.write_raw_command(
+                    bytes.fromhex("0001020100"), "getUpdatedPower"
+                )
+                await asyncio.sleep(2.0)
+
+                await self.ble_client.write_raw_command(
+                    bytes.fromhex("0001020400"), "startGettingHistory"
+                )
+                await asyncio.sleep(1.5)
+
+                await self.ble_client.write_raw_command(
+                    bytes.fromhex("0001020306") + ts_start + b"\x00\x00",
+                    "getEvery30sPowerConsumption(start+0000)",
+                )
+                await asyncio.sleep(4.0)
+
+                await self.ble_client.write_raw_command(
+                    bytes.fromhex("0001021308") + ts_start + ts_end,
+                    "getEvery30sWithinHours(start+end)",
+                )
+                await asyncio.sleep(4.0)
+
+                await self.ble_client.write_raw_command(
+                    bytes.fromhex("0001020600"), "endGettingHistory"
+                )
+                await asyncio.sleep(1.5)
+            finally:
+                self.ble_client.probe_logging = False
+                if not self.continuous_mode and self.ble_client.is_connected:
+                    await self._async_safe_disconnect()
 
     async def _async_poll_once(self, raise_on_fail: bool = False) -> None:
         """Connect, capture one reading + battery if due, then disconnect."""

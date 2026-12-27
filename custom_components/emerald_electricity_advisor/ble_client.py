@@ -42,6 +42,7 @@ class EmeraldBLEClient:
         self.on_disconnect_callback = on_disconnect_callback
         self.client: Optional[BleakClient] = None
         self.is_connected = False
+        self.probe_logging = False
 
     def _handle_client_disconnect(self, client: BleakClient) -> None:
         """Handle physical disconnections from the Bleak client."""
@@ -189,11 +190,26 @@ class EmeraldBLEClient:
     def _notification_handler(self, sender, data: bytearray) -> None:
         """Handle synchronous callback from the Bleak background thread."""
         try:
+            if self.probe_logging:
+                _LOGGER.info("EMERALD_PROBE RX (%d bytes): %s", len(data), bytes(data).hex())
             parsed_data = self._parse_notification(data)
             if parsed_data and self.on_data_callback:
                 self.on_data_callback(parsed_data)
         except Exception as err:
             _LOGGER.error(f"Error parsing notification: {err}")
+    async def write_raw_command(self, payload: bytes, label: str) -> bool:
+        """Write a raw BLE command to the write characteristic."""
+        if not self.is_connected or not self.client:
+            _LOGGER.warning("EMERALD_PROBE skip %s: not connected", label)
+            return False
+        try:
+            _LOGGER.info("EMERALD_PROBE TX %s: %s", label, payload.hex())
+            await self.client.write_gatt_char(WRITE_CHAR_UUID, payload, response=False)
+            return True
+        except BleakError as err:
+            _LOGGER.warning("EMERALD_PROBE TX %s failed: %s", label, err)
+            return False
+
 
     def _parse_notification(self, data: bytearray) -> Optional[dict]:
         """Parse the raw 30-second payload broadcast."""
