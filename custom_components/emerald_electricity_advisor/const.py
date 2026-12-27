@@ -22,5 +22,10 @@ RETURN_30S_POWER_CONSUMPTION_CMD: Final = "0001020a06"
 
 # Background check intervals (seconds)
 WATCHDOG_INTERVAL: Final = 60
-HEARTBEAT_INTERVAL: Final = 300  # 5-minute keep-alive ping
-BATTERY_SCAN_INTERVAL: Final = 21600  # Poll battery every 6 hours
+HEARTBEAT_INTERVAL: Final = 300  # 5-minute keep-alive ping (continuous mode only)
+BATTERY_SCAN_INTERVAL: Final = 21600  # Poll battery at most every 6 hours
+
+# Poll-and-disconnect & continuous mode defaults
+DEFAULT_POLL_INTERVAL_MINUTES: Final = 15
+DEFAULT_CONTINUOUS_DURATION_MINUTES: Final = 30  # 0 = until toggled off
+POLL_DATA_TIMEOUT_SECONDS: Final = 40

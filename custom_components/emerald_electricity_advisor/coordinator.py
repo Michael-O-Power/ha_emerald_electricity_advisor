@@ -1,33 +1,36 @@
- 
 """Data update coordinator for Emerald Electricity Advisor."""
+import asyncio
+from datetime import datetime, timedelta
 import logging
-from datetime import timedelta
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
-from homeassistant.core import HomeAssistant, callback
-from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
-from homeassistant.helpers.event import async_track_time_interval
 from homeassistant.config_entries import ConfigEntry
+from homeassistant.core import HomeAssistant, callback
+from homeassistant.helpers.event import async_call_later, async_track_time_interval
+from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.util import dt as dt_util
 
 from .ble_client import EmeraldBLEClient
 from .const import (
+    BATTERY_SCAN_INTERVAL,
     CONF_BLE_ADDRESS,
     CONF_PULSES_PER_KWH,
+    DEFAULT_CONTINUOUS_DURATION_MINUTES,
+    DEFAULT_POLL_INTERVAL_MINUTES,
     DOMAIN,
-    WATCHDOG_INTERVAL,
-    BATTERY_SCAN_INTERVAL,
     HEARTBEAT_INTERVAL,
+    POLL_DATA_TIMEOUT_SECONDS,
+    WATCHDOG_INTERVAL,
 )
 
 _LOGGER = logging.getLogger(__name__)
 
 
 class EmeraldDataUpdateCoordinator(DataUpdateCoordinator):
-    """Class to manage push-based data from the Emerald device."""
+    """Manage poll-and-disconnect and optional continuous BLE streaming."""
 
     def __init__(self, hass: HomeAssistant, entry: ConfigEntry) -> None:
-        """Initialize the push coordinator."""
+        """Initialize the coordinator."""
         super().__init__(
             hass,
             _LOGGER,
@@ -35,7 +38,8 @@ class EmeraldDataUpdateCoordinator(DataUpdateCoordinator):
             update_interval=None,
         )
 
-        self.last_data_received = None
+        self.last_data_received: Optional[datetime] = None
+        self.last_battery_read: Optional[datetime] = None
         self.entry = entry
 
         self.ble_client = EmeraldBLEClient(
@@ -43,17 +47,30 @@ class EmeraldDataUpdateCoordinator(DataUpdateCoordinator):
             ble_address=entry.data[CONF_BLE_ADDRESS],
             pulses_per_kwh=entry.data[CONF_PULSES_PER_KWH],
             on_data_callback=self._on_device_data,
-            on_disconnect_callback=self._on_disconnect, 
+            on_disconnect_callback=self._on_disconnect,
         )
-        
-        # Tracking listeners
+
+        self._ble_lock = asyncio.Lock()
+        self._packet_event = asyncio.Event()
+        self._intentional_disconnect = False
+        self._consecutive_failures = 0
+
+        # Mode & parameter state (overridden by restored Number entities on setup)
+        self.continuous_mode: bool = False
+        self.continuous_duration_minutes: int = DEFAULT_CONTINUOUS_DURATION_MINUTES
+        self.poll_interval_minutes: int = DEFAULT_POLL_INTERVAL_MINUTES
+        self.continuous_expires_at: Optional[datetime] = None
+
+        # Scheduled task unsubscribers
+        self._unsub_poll = None
         self._unsub_watchdog = None
-        self._unsub_battery = None
         self._unsub_heartbeat = None
-        
+        self._unsub_battery = None
+        self._unsub_continuous_timer = None
+
         self.total_pulses = 0
         self.total_energy_kwh = 0.0
-        
+
         self.data: Dict[str, Any] = {
             "power_watts": 0,
             "energy_kwh": 0.0,
@@ -63,111 +80,297 @@ class EmeraldDataUpdateCoordinator(DataUpdateCoordinator):
         }
 
     async def _async_update_data(self) -> Dict[str, Any]:
-        """Fetch initial data and establish the persistent BLE connection."""
+        """Perform an initial or manual poll-and-disconnect cycle."""
+        await self._async_poll_once(raise_on_fail=True)
+        if not self.continuous_mode:
+            self._schedule_poll_timer()
+        return self.data
+
+    async def async_poll_now(self) -> None:
+        """Trigger an immediate poll (called by Poll Now button)."""
+        if self.continuous_mode:
+            if self.ble_client.is_connected:
+                await self._async_read_battery_if_due(force=True)
+            else:
+                await self._async_start_continuous_connection()
+            return
+
+        await self._async_poll_once(raise_on_fail=False)
+
+    async def _async_scheduled_poll(self, now: Any) -> None:
+        """Run a scheduled poll-and-disconnect cycle."""
+        if self.continuous_mode:
+            return
+        await self._async_poll_once(raise_on_fail=False)
+
+    async def _async_poll_once(self, raise_on_fail: bool = False) -> None:
+        """Connect, capture one reading + battery if due, then disconnect."""
+        async with self._ble_lock:
+            if self.continuous_mode:
+                return
+
+            self._packet_event.clear()
+            connected = False
+            try:
+                if not self.ble_client.is_connected:
+                    connected = await self.ble_client.connect(self.hass)
+                else:
+                    connected = True
+
+                if not connected:
+                    self._consecutive_failures += 1
+                    msg = "Failed to connect to Emerald device during poll"
+                    if raise_on_fail or self._consecutive_failures >= 3:
+                        raise UpdateFailed(msg)
+                    _LOGGER.warning("%s (attempt %s/3)", msg, self._consecutive_failures)
+                    return
+
+                self._consecutive_failures = 0
+
+                # Wait for one 30s push packet so power/energy/pulses update
+                try:
+                    await asyncio.wait_for(
+                        self._packet_event.wait(), timeout=POLL_DATA_TIMEOUT_SECONDS
+                    )
+                except asyncio.TimeoutError:
+                    _LOGGER.warning(
+                        "Timed out waiting %ss for Emerald data packet during poll",
+                        POLL_DATA_TIMEOUT_SECONDS,
+                    )
+
+                await self._async_read_battery_if_due(force=self.data.get("battery_level") is None)
+                self.last_update_success = True
+            except UpdateFailed:
+                raise
+            except Exception as err:
+                self._consecutive_failures += 1
+                if raise_on_fail or self._consecutive_failures >= 3:
+                    raise UpdateFailed(f"Error communicating with Emerald device: {err}") from err
+                _LOGGER.warning("Poll error (attempt %s/3): %s", self._consecutive_failures, err)
+            finally:
+                if not self.continuous_mode and self.ble_client.is_connected:
+                    await self._async_safe_disconnect()
+
+    async def _async_read_battery_if_due(self, force: bool = False) -> None:
+        """Read battery characteristic at most once per BATTERY_SCAN_INTERVAL unless forced."""
+        if not self.ble_client.is_connected:
+            return
+        now = dt_util.utcnow()
+        if (
+            not force
+            and self.last_battery_read is not None
+            and (now - self.last_battery_read).total_seconds() < BATTERY_SCAN_INTERVAL
+        ):
+            return
+
+        battery = await self.ble_client.get_battery()
+        if battery is not None:
+            self.last_battery_read = now
+            new_data = dict(self.data)
+            new_data["battery_level"] = battery
+            self.async_set_updated_data(new_data)
+
+    async def _async_safe_disconnect(self) -> None:
+        """Disconnect cleanly without marking sensors unavailable."""
+        self._intentional_disconnect = True
         try:
+            await self.ble_client.disconnect()
+        finally:
+            self._intentional_disconnect = False
+
+    def _schedule_poll_timer(self) -> None:
+        """Schedule or reschedule the periodic poll timer."""
+        if self._unsub_poll:
+            self._unsub_poll()
+            self._unsub_poll = None
+        if not self.continuous_mode:
+            self._unsub_poll = async_track_time_interval(
+                self.hass,
+                self._async_scheduled_poll,
+                timedelta(minutes=self.poll_interval_minutes),
+            )
+
+    def _start_continuous_monitors(self) -> None:
+        """Start watchdog, heartbeat, and battery listeners for continuous mode."""
+        if not self._unsub_watchdog:
+            self._unsub_watchdog = async_track_time_interval(
+                self.hass, self._async_watchdog_check, timedelta(seconds=WATCHDOG_INTERVAL)
+            )
+        if not self._unsub_heartbeat:
+            self._unsub_heartbeat = async_track_time_interval(
+                self.hass, self._async_send_heartbeat, timedelta(seconds=HEARTBEAT_INTERVAL)
+            )
+        if not self._unsub_battery:
+            self._unsub_battery = async_track_time_interval(
+                self.hass, self._async_update_battery, timedelta(seconds=BATTERY_SCAN_INTERVAL)
+            )
+
+    def _stop_continuous_monitors(self) -> None:
+        """Stop watchdog, heartbeat, and battery listeners."""
+        if self._unsub_watchdog:
+            self._unsub_watchdog()
+            self._unsub_watchdog = None
+        if self._unsub_heartbeat:
+            self._unsub_heartbeat()
+            self._unsub_heartbeat = None
+        if self._unsub_battery:
+            self._unsub_battery()
+            self._unsub_battery = None
+
+    def _cancel_continuous_timer(self) -> None:
+        """Cancel any active continuous-mode auto-off timer."""
+        if self._unsub_continuous_timer:
+            self._unsub_continuous_timer()
+            self._unsub_continuous_timer = None
+        self.continuous_expires_at = None
+
+    def _arm_continuous_timer(self) -> None:
+        """Arm the auto-off timer if continuous_duration_minutes > 0."""
+        self._cancel_continuous_timer()
+        if self.continuous_mode and self.continuous_duration_minutes > 0:
+            duration_s = self.continuous_duration_minutes * 60
+            self.continuous_expires_at = dt_util.utcnow() + timedelta(seconds=duration_s)
+            self._unsub_continuous_timer = async_call_later(
+                self.hass, duration_s, self._async_continuous_timeout
+            )
+
+    async def _async_continuous_timeout(self, now: Any) -> None:
+        """Handle expiration of the continuous connection timer."""
+        _LOGGER.info(
+            "Continuous connection duration (%s min) elapsed; returning to poll-and-disconnect mode.",
+            self.continuous_duration_minutes,
+        )
+        await self.async_set_continuous_mode(False)
+
+    async def _async_start_continuous_connection(self) -> None:
+        """Establish BLE connection and start continuous monitors."""
+        async with self._ble_lock:
+            if not self.continuous_mode:
+                return
             if not self.ble_client.is_connected:
                 if not await self.ble_client.connect(self.hass):
-                    raise UpdateFailed("Failed to connect to Emerald device")
+                    _LOGGER.warning("Failed to connect when enabling continuous mode; watchdog will retry.")
+                    if self.last_data_received is None:
+                        self.last_data_received = dt_util.utcnow()
+                    self._start_continuous_monitors()
+                    return
+            self._start_continuous_monitors()
+            await self._async_read_battery_if_due(force=self.data.get("battery_level") is None)
+            self.last_update_success = True
 
-                # Setup background protection tasks now that we are connected
-                if not self._unsub_watchdog:
-                    self._unsub_watchdog = async_track_time_interval(
-                        self.hass, self._async_watchdog_check, timedelta(seconds=WATCHDOG_INTERVAL)
-                    )
-                if not self._unsub_heartbeat:
-                    self._unsub_heartbeat = async_track_time_interval(
-                        self.hass, self._async_send_heartbeat, timedelta(seconds=HEARTBEAT_INTERVAL)
-                    )
-                if not self._unsub_battery:
-                    self._unsub_battery = async_track_time_interval(
-                        self.hass, self._async_update_battery, timedelta(seconds=BATTERY_SCAN_INTERVAL)
-                    )
+    async def async_set_continuous_mode(self, enabled: bool) -> None:
+        """Enable or disable continuous BLE connection mode."""
+        if enabled:
+            self.continuous_mode = True
+            if self._unsub_poll:
+                self._unsub_poll()
+                self._unsub_poll = None
+            self._arm_continuous_timer()
+            self.async_update_listeners()
+            await self._async_start_continuous_connection()
+        else:
+            self.continuous_mode = False
+            self._cancel_continuous_timer()
+            self._stop_continuous_monitors()
+            async with self._ble_lock:
+                if self.ble_client.is_connected:
+                    await self._async_safe_disconnect()
+            self._schedule_poll_timer()
+            self.last_update_success = True
+            self.async_update_listeners()
 
-            # Grab an initial baseline battery read
-            battery = await self.ble_client.get_battery()
-            if battery is not None:
-                self.data["battery_level"] = battery
-                
-            return self.data
+    @callback
+    def set_continuous_duration(self, minutes: int) -> None:
+        """Update continuous connection duration (0 = until toggled off)."""
+        self.continuous_duration_minutes = max(0, int(minutes))
+        if self.continuous_mode:
+            self._arm_continuous_timer()
+        self.async_update_listeners()
 
-        except Exception as err:
-            raise UpdateFailed(f"Error communicating with Emerald device: {err}")
+    @callback
+    def set_poll_interval(self, minutes: int) -> None:
+        """Update poll interval in minutes."""
+        self.poll_interval_minutes = max(1, int(minutes))
+        if not self.continuous_mode:
+            self._schedule_poll_timer()
+        self.async_update_listeners()
 
     async def _async_send_heartbeat(self, now: Any) -> None:
-        """Periodic keep-alive ping to prevent device sleep."""
-        if self.ble_client.is_connected:
+        """Periodic keep-alive ping to prevent device sleep in continuous mode."""
+        if self.continuous_mode and self.ble_client.is_connected:
             await self.ble_client.send_heartbeat()
 
     async def _async_watchdog_check(self, now: Any) -> None:
-        """Independent loop to verify the push stream hasn't died silently."""
+        """Verify the push stream hasn't died silently during continuous mode."""
+        if not self.continuous_mode:
+            return
         if self.last_data_received is not None:
             time_since_last = (dt_util.utcnow() - self.last_data_received).total_seconds()
-            if time_since_last > 90:
-                _LOGGER.error(f"Watchdog tripped: No data from Emerald for {time_since_last} seconds. Forcing reconnect.")
-                
+            if time_since_last > 120:
+                _LOGGER.error(
+                    "Watchdog tripped: No data from Emerald for %.1f seconds. Forcing reconnect.",
+                    time_since_last,
+                )
                 if self.ble_client.is_connected:
                     await self.ble_client.disconnect()
-                
-                self.last_data_received = None 
+                self.last_data_received = None
                 self._on_disconnect()
-                
-                # Attempt to restart the connection in the background
-                self.hass.async_create_task(self.ble_client.connect(self.hass))
+                self.hass.async_create_task(self._async_start_continuous_connection())
 
     async def _async_update_battery(self, now: Any) -> None:
-        """Infrequent battery poll to save device lifespan."""
-        if self.ble_client.is_connected:
-            battery = await self.ble_client.get_battery()
-            if battery is not None:
-                new_data = dict(self.data)
-                new_data["battery_level"] = battery
-                self.async_set_updated_data(new_data)
+        """Infrequent battery poll during continuous mode."""
+        if self.continuous_mode and self.ble_client.is_connected:
+            await self._async_read_battery_if_due(force=True)
 
     def _on_device_data(self, data: Dict[str, Any]) -> None:
         """Handle pushed data from the Bleak background thread."""
-        # Safely bounce execution off the Bleak background thread and onto HA's main event loop
         self.hass.loop.call_soon_threadsafe(self._async_process_device_data, data)
 
     @callback
     def _async_process_device_data(self, data: Dict[str, Any]) -> None:
         """Process data safely on the Home Assistant main event loop with deduplication."""
-        # Check the hardware-generated timestamp from the BLE payload against our last recorded state
         if data.get("timestamp") == self.data.get("timestamp"):
-            _LOGGER.debug("Dropped duplicate Emerald BLE packet for timestamp: %s", data.get("timestamp"))
+            _LOGGER.debug(
+                "Dropped duplicate Emerald BLE packet for timestamp: %s",
+                data.get("timestamp"),
+            )
+            self._packet_event.set()
             return
 
         self.last_data_received = dt_util.utcnow()
         new_data = dict(self.data)
-        
+
         if "pulses" in data:
             self.total_pulses += data["pulses"]
             new_data["pulses"] = self.total_pulses
-            
+
         if "energy_kwh" in data:
             self.total_energy_kwh += data["energy_kwh"]
             new_data["energy_kwh"] = self.total_energy_kwh
-            
+
         if "power_watts" in data:
             new_data["power_watts"] = data["power_watts"]
-            
+
         if "timestamp" in data:
             new_data["timestamp"] = data["timestamp"]
 
         self.async_set_updated_data(new_data)
-        
+        self._packet_event.set()
+
     def _on_disconnect(self) -> None:
         """Handle physical BLE disconnection safely."""
+        if self._intentional_disconnect or not self.continuous_mode:
+            return
         self.last_update_success = False
         self.hass.loop.call_soon_threadsafe(self.async_update_listeners)
 
     async def async_shutdown(self) -> None:
         """Clean up tasks and connection on integration unload."""
-        if self._unsub_watchdog:
-            self._unsub_watchdog()
-        if self._unsub_heartbeat:
-            self._unsub_heartbeat()
-        if self._unsub_battery:
-            self._unsub_battery()
-            
+        if self._unsub_poll:
+            self._unsub_poll()
+            self._unsub_poll = None
+        self._cancel_continuous_timer()
+        self._stop_continuous_monitors()
+
         if self.ble_client.is_connected:
-            await self.ble_client.disconnect()
+            await self._async_safe_disconnect()
