@@ -20,7 +20,7 @@ async def async_setup_entry(
     async_add_entities(
         [
             EmeraldPollNowButton(coordinator, config_entry),
-            # EmeraldProbeHistoryButton(coordinator, config_entry),
+            EmeraldProbeHistoryButton(coordinator, config_entry),
         ]
     )
 

@@ -98,8 +98,8 @@ class EmeraldDataUpdateCoordinator(DataUpdateCoordinator):
         await self._async_poll_once(raise_on_fail=False)
 
     async def async_probe_history(self) -> None:
-        """Probe Emerald history BLE commands and log raw responses."""
-        def _encode_ts(dt: datetime) -> bytes:
+        """Probe Emerald history BLE commands with auto-upload off and alt formats."""
+        def _encode_ts(dt: datetime, endian: str = "big") -> bytes:
             val = (
                 ((dt.year - 2000) << 26)
                 | (dt.month << 22)
@@ -108,7 +108,7 @@ class EmeraldDataUpdateCoordinator(DataUpdateCoordinator):
                 | (dt.minute << 6)
                 | dt.second
             )
-            return val.to_bytes(4, "big")
+            return val.to_bytes(4, endian)
 
         async with self._ble_lock:
             self.ble_client.probe_logging = True
@@ -120,21 +120,66 @@ class EmeraldDataUpdateCoordinator(DataUpdateCoordinator):
 
                 now_local = dt_util.now()
                 midnight_local = now_local.replace(hour=0, minute=0, second=0, microsecond=0)
+                two_h_ago = now_local - timedelta(hours=2)
                 end_local = now_local + timedelta(hours=1)
-                ts_midnight = _encode_ts(midnight_local)
-                ts_end = _encode_ts(end_local)
 
+                # Disable auto-upload first
                 await self.ble_client.write_raw_command(
-                    bytes.fromhex("0001021308") + ts_midnight + ts_end,
-                    "getEvery30sWithinHours(midnight..now+1h)",
+                    bytes.fromhex("0001020b0100"), "disableAutoUpload"
                 )
-                await asyncio.sleep(8.0)
+                await asyncio.sleep(1.5)
 
+                # 1. 0001021308: 2h ago .. now+1h (big-endian)
                 await self.ble_client.write_raw_command(
-                    bytes.fromhex("0001020306") + ts_midnight + bytes.fromhex("0064"),
-                    "getEvery30sPowerConsumption(midnight+0064)",
+                    bytes.fromhex("0001021308") + _encode_ts(two_h_ago) + _encode_ts(end_local),
+                    "withinHours_2h_BE",
                 )
-                await asyncio.sleep(8.0)
+                await asyncio.sleep(3.0)
+
+                # 2. 0001021308: midnight .. now+1h (big-endian)
+                await self.ble_client.write_raw_command(
+                    bytes.fromhex("0001021308") + _encode_ts(midnight_local) + _encode_ts(end_local),
+                    "withinHours_midnight_BE",
+                )
+                await asyncio.sleep(3.0)
+
+                # 3. 0001021308: 2h ago .. now+1h (little-endian)
+                await self.ble_client.write_raw_command(
+                    bytes.fromhex("0001021308")
+                    + _encode_ts(two_h_ago, "little")
+                    + _encode_ts(end_local, "little"),
+                    "withinHours_2h_LE",
+                )
+                await asyncio.sleep(3.0)
+
+                # 4. 0001020306: midnight + 0018 (24h)
+                await self.ble_client.write_raw_command(
+                    bytes.fromhex("0001020306") + _encode_ts(midnight_local) + bytes.fromhex("0018"),
+                    "every30s_midnight_0018",
+                )
+                await asyncio.sleep(3.0)
+
+                # 5. 0001020306: 2h ago + 0002 (2h)
+                await self.ble_client.write_raw_command(
+                    bytes.fromhex("0001020306") + _encode_ts(two_h_ago) + bytes.fromhex("0002"),
+                    "every30s_2h_0002",
+                )
+                await asyncio.sleep(3.0)
+
+                # 6. 0001020306: raw 6-byte YMDHMS
+                raw_ymdhms = bytes([
+                    midnight_local.year - 2000,
+                    midnight_local.month,
+                    midnight_local.day,
+                    0,
+                    0,
+                    0,
+                ])
+                await self.ble_client.write_raw_command(
+                    bytes.fromhex("0001020306") + raw_ymdhms,
+                    "every30s_raw_ymdhms",
+                )
+                await asyncio.sleep(3.0)
             finally:
                 self.ble_client.probe_logging = False
                 if not self.continuous_mode and self.ble_client.is_connected:
@@ -147,8 +192,8 @@ class EmeraldDataUpdateCoordinator(DataUpdateCoordinator):
         await self._async_poll_once(raise_on_fail=False)
 
     async def async_probe_history(self) -> None:
-        """Probe Emerald history BLE commands and log raw responses."""
-        def _encode_ts(dt: datetime) -> bytes:
+        """Probe Emerald history BLE commands with auto-upload off and alt formats."""
+        def _encode_ts(dt: datetime, endian: str = "big") -> bytes:
             val = (
                 ((dt.year - 2000) << 26)
                 | (dt.month << 22)
@@ -157,7 +202,7 @@ class EmeraldDataUpdateCoordinator(DataUpdateCoordinator):
                 | (dt.minute << 6)
                 | dt.second
             )
-            return val.to_bytes(4, "big")
+            return val.to_bytes(4, endian)
 
         async with self._ble_lock:
             self.ble_client.probe_logging = True
@@ -169,21 +214,66 @@ class EmeraldDataUpdateCoordinator(DataUpdateCoordinator):
 
                 now_local = dt_util.now()
                 midnight_local = now_local.replace(hour=0, minute=0, second=0, microsecond=0)
+                two_h_ago = now_local - timedelta(hours=2)
                 end_local = now_local + timedelta(hours=1)
-                ts_midnight = _encode_ts(midnight_local)
-                ts_end = _encode_ts(end_local)
 
+                # Disable auto-upload first
                 await self.ble_client.write_raw_command(
-                    bytes.fromhex("0001021308") + ts_midnight + ts_end,
-                    "getEvery30sWithinHours(midnight..now+1h)",
+                    bytes.fromhex("0001020b0100"), "disableAutoUpload"
                 )
-                await asyncio.sleep(8.0)
+                await asyncio.sleep(1.5)
 
+                # 1. 0001021308: 2h ago .. now+1h (big-endian)
                 await self.ble_client.write_raw_command(
-                    bytes.fromhex("0001020306") + ts_midnight + bytes.fromhex("0064"),
-                    "getEvery30sPowerConsumption(midnight+0064)",
+                    bytes.fromhex("0001021308") + _encode_ts(two_h_ago) + _encode_ts(end_local),
+                    "withinHours_2h_BE",
                 )
-                await asyncio.sleep(8.0)
+                await asyncio.sleep(3.0)
+
+                # 2. 0001021308: midnight .. now+1h (big-endian)
+                await self.ble_client.write_raw_command(
+                    bytes.fromhex("0001021308") + _encode_ts(midnight_local) + _encode_ts(end_local),
+                    "withinHours_midnight_BE",
+                )
+                await asyncio.sleep(3.0)
+
+                # 3. 0001021308: 2h ago .. now+1h (little-endian)
+                await self.ble_client.write_raw_command(
+                    bytes.fromhex("0001021308")
+                    + _encode_ts(two_h_ago, "little")
+                    + _encode_ts(end_local, "little"),
+                    "withinHours_2h_LE",
+                )
+                await asyncio.sleep(3.0)
+
+                # 4. 0001020306: midnight + 0018 (24h)
+                await self.ble_client.write_raw_command(
+                    bytes.fromhex("0001020306") + _encode_ts(midnight_local) + bytes.fromhex("0018"),
+                    "every30s_midnight_0018",
+                )
+                await asyncio.sleep(3.0)
+
+                # 5. 0001020306: 2h ago + 0002 (2h)
+                await self.ble_client.write_raw_command(
+                    bytes.fromhex("0001020306") + _encode_ts(two_h_ago) + bytes.fromhex("0002"),
+                    "every30s_2h_0002",
+                )
+                await asyncio.sleep(3.0)
+
+                # 6. 0001020306: raw 6-byte YMDHMS
+                raw_ymdhms = bytes([
+                    midnight_local.year - 2000,
+                    midnight_local.month,
+                    midnight_local.day,
+                    0,
+                    0,
+                    0,
+                ])
+                await self.ble_client.write_raw_command(
+                    bytes.fromhex("0001020306") + raw_ymdhms,
+                    "every30s_raw_ymdhms",
+                )
+                await asyncio.sleep(3.0)
             finally:
                 self.ble_client.probe_logging = False
                 if not self.continuous_mode and self.ble_client.is_connected:
